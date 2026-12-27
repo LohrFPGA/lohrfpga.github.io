@@ -1,0 +1,63 @@
+name: Package VHDL projects
+on:
+  push:
+    branches: [main]
+    paths: ['library.json', '.github/workflows/release.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: lohr-releases
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish new VHDL release files
+        shell: python
+        run: |
+          import base64, json, os, re, subprocess, tempfile, zipfile
+          from pathlib import Path
+
+          def package(p, filename):
+              with zipfile.ZipFile(filename, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+                  for index, field in enumerate(('src','tb')):
+                      name = p.get(field+'File') or ('source.vhd','testbench.vhd')[index]
+                      if not re.fullmatch(r'[A-Za-z0-9._-]+\.vhdl?',name,re.I):
+                          raise ValueError('Unsafe source filename')
+                      if name in z.namelist():
+                          name='tb_'+name
+                      z.writestr(name,p[field])
+                  meta, image=p['wave'].split(',',1)
+                  ext={'data:image/png;base64':'png','data:image/webp;base64':'webp','data:image/jpeg;base64':'jpg'}[meta]
+                  z.writestr('waveform.'+ext,base64.b64decode(image,validate=True))
+                  labels=['FPGA','Clock (MHz)','LUTs','Flip-flops','BRAM','DSP slices']
+                  details=[k+' = '+str(v) for k,v in zip(labels,p.get('results',[])) if v]
+                  z.writestr('README.txt','\n'.join([p['title'],p['level'],'VHDL · Vivado 2019.1',p.get('desc',''),*details,p.get('hardware','')]))
+
+          def main():
+              for item in json.loads(Path('library.json').read_text(encoding='utf-8')):
+                  tag=item.get('release','')
+                  if item.get('draft') is not False or not re.fullmatch(r'vhdl-[0-9a-f-]{36}',tag):
+                      continue
+                  gh=['gh','release']
+                  existing=subprocess.run(gh+['view',tag,'--json','assets'],capture_output=True)
+                  if existing.returncode==0 and any(x['name']=='LohrFPGA.zip' for x in json.loads(existing.stdout)['assets']):
+                      continue
+                  with tempfile.TemporaryDirectory() as work:
+                      out=Path(work)/'LohrFPGA.zip'
+                      package(item,out)
+                      if existing.returncode==0:
+                          subprocess.run(gh+['upload',tag,str(out)],check=True)
+                      else:
+                          subprocess.run(gh+['create',tag,str(out),'--target',os.environ['GITHUB_SHA'],'--title='+item['title'],'--notes','VHDL design files, testbench and simulation waveform.'],check=True)
+
+          if __name__=='__main__':
+              main()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
