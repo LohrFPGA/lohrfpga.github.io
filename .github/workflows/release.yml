@@ -25,19 +25,41 @@ jobs:
 
           def package(p, filename):
               with zipfile.ZipFile(filename, 'w', compression=zipfile.ZIP_DEFLATED) as z:
-                  for index, field in enumerate(('src','tb')):
-                      name = p.get(field+'File') or ('source.vhd','testbench.vhd')[index]
-                      if not re.fullmatch(r'[A-Za-z0-9._-]+\.vhdl?',name,re.I):
-                          raise ValueError('Unsafe source filename')
-                      if name in z.namelist():
-                          name='tb_'+name
-                      z.writestr(name,p[field])
-                  meta, image=p['wave'].split(',',1)
-                  ext={'data:image/png;base64':'png','data:image/webp;base64':'webp','data:image/jpeg;base64':'jpg'}[meta]
-                  z.writestr('waveform.'+ext,base64.b64decode(image,validate=True))
-                  labels=['FPGA','Clock (MHz)','LUTs','Flip-flops','BRAM','DSP slices']
+                  used=set()
+                  def add(name, data):
+                      if not name or name in ('.','..') or re.search(r'[\\/:\x00-\x1f\x7f]',name):
+                          raise ValueError('Unsafe attachment filename')
+                      stem, ext=os.path.splitext(name)
+                      n=1
+                      while name.lower() in used:
+                          n+=1
+                          name=f'{stem} ({n}){ext}'
+                      used.add(name.lower())
+                      z.writestr(name,data)
+                  if 'files' in p:
+                      for f in p['files']:
+                          data=bytearray()
+                          for part in f['parts']:
+                              if not re.fullmatch('[0-9a-f]{40}',part):
+                                  raise ValueError('Invalid attachment ID')
+                              path=Path('attachments',part+'.txt')
+                              if path.is_symlink() or path.parent.is_symlink():
+                                  raise ValueError('Invalid attachment path')
+                              data.extend(base64.b64decode(path.read_bytes(),validate=True))
+                          if len(data)!=f['size']:
+                              raise ValueError('Incomplete attachment')
+                          add(f['name'],data)
+                  else:
+                      for field,default in [('src','source.vhd'),('tb','testbench.vhd')]:
+                          if p.get(field):
+                              add(p.get(field+'File') or default,p[field])
+                  if p.get('wave'):
+                      meta, image=p['wave'].split(',',1)
+                      ext={'data:image/png;base64':'png','data:image/webp;base64':'webp','data:image/jpeg;base64':'jpg'}[meta]
+                      add('waveform.'+ext,base64.b64decode(image,validate=True))
+                  labels=['Target FPGA','Clock (MHz)','LUTs','Flip-flops','BRAM','DSP slices']
                   details=[k+' = '+str(v) for k,v in zip(labels,p.get('results',[])) if v]
-                  z.writestr('README.txt','\n'.join([p['title'],p['level'],'VHDL · Vivado 2019.1',p.get('desc',''),*details,p.get('hardware','')]))
+                  add('README.txt','\n'.join(filter(None,[p['title'],p['level'],'VHDL · Vivado 2019.1',p.get('desc',''),*details,p.get('hardware','')])))
 
           def main():
               for item in json.loads(Path('library.json').read_text(encoding='utf-8')):
@@ -54,7 +76,7 @@ jobs:
                       if existing.returncode==0:
                           subprocess.run(gh+['upload',tag,str(out)],check=True)
                       else:
-                          subprocess.run(gh+['create',tag,str(out),'--target',os.environ['GITHUB_SHA'],'--title='+item['title'],'--notes','VHDL design files, testbench and simulation waveform.'],check=True)
+                          subprocess.run(gh+['create',tag,str(out),'--target',os.environ['GITHUB_SHA'],'--title='+item['title'],'--notes','LohrFPGA project files.'],check=True)
 
           if __name__=='__main__':
               main()
