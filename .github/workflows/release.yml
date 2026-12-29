@@ -12,7 +12,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,7 +26,7 @@ jobs:
           def package(p, filename):
               with zipfile.ZipFile(filename, 'w', compression=zipfile.ZIP_DEFLATED) as z:
                   used=set()
-                  def add(name, data):
+                  def claim(name):
                       if not name or name in ('.','..') or re.search(r'[\\/:\x00-\x1f\x7f]',name):
                           raise ValueError('Unsafe attachment filename')
                       stem, ext=os.path.splitext(name)
@@ -35,20 +35,25 @@ jobs:
                           n+=1
                           name=f'{stem} ({n}){ext}'
                       used.add(name.lower())
-                      z.writestr(name,data)
+                      return name
+                  def add(name,data):
+                      z.writestr(claim(name),data)
                   if 'files' in p:
                       for f in p['files']:
-                          data=bytearray()
-                          for part in f['parts']:
-                              if not re.fullmatch('[0-9a-f]{40}',part):
-                                  raise ValueError('Invalid attachment ID')
-                              path=Path('attachments',part+'.txt')
-                              if path.is_symlink() or path.parent.is_symlink():
-                                  raise ValueError('Invalid attachment path')
-                              data.extend(base64.b64decode(path.read_bytes(),validate=True))
-                          if len(data)!=f['size']:
+                          folder=Path('_attachments' if f.get('external') else 'attachments')
+                          size=0
+                          with z.open(claim(f['name']),'w',force_zip64=f['size']>=2**31-1) as output:
+                              for part in f['parts']:
+                                  if not re.fullmatch('[0-9a-f]{40}',part):
+                                      raise ValueError('Invalid attachment ID')
+                                  path=folder/(part+'.txt')
+                                  if path.is_symlink() or folder.is_symlink():
+                                      raise ValueError('Invalid attachment path')
+                                  chunk=base64.b64decode(path.read_bytes(),validate=True)
+                                  output.write(chunk)
+                                  size+=len(chunk)
+                          if size!=f['size']:
                               raise ValueError('Incomplete attachment')
-                          add(f['name'],data)
                   else:
                       for field,default in [('src','source.vhd'),('tb','testbench.vhd')]:
                           if p.get(field):
@@ -68,15 +73,33 @@ jobs:
                       continue
                   gh=['gh','release']
                   existing=subprocess.run(gh+['view',tag,'--json','assets'],capture_output=True)
-                  if existing.returncode==0 and any(x['name']=='LohrFPGA.zip' for x in json.loads(existing.stdout)['assets']):
+                  names={x['name'] for x in json.loads(existing.stdout)['assets']} if existing.returncode==0 else set()
+                  if 'LohrFPGA.zip' in names or 'LohrFPGA-parts.txt' in names:
                       continue
                   with tempfile.TemporaryDirectory() as work:
                       out=Path(work)/'LohrFPGA.zip'
                       package(item,out)
-                      if existing.returncode==0:
+                      if existing.returncode!=0:
+                          subprocess.run(gh+['create',tag,'--target',os.environ['GITHUB_SHA'],'--title='+item['title'],'--notes','LohrFPGA project files.'],check=True)
+                      if out.stat().st_size<2**31:
                           subprocess.run(gh+['upload',tag,str(out)],check=True)
                       else:
-                          subprocess.run(gh+['create',tag,str(out),'--target',os.environ['GITHUB_SHA'],'--title='+item['title'],'--notes','LohrFPGA project files.'],check=True)
+                          index=Path(work)/'LohrFPGA-parts.txt'
+                          parts=[]
+                          with out.open('rb') as source:
+                              while source.tell()<out.stat().st_size:
+                                  part=Path(work)/f'LohrFPGA.zip.{len(parts)+1:04d}'
+                                  parts.append(part.name)
+                                  with part.open('wb') as split:
+                                      for _ in range(1536):
+                                          block=source.read(1024*1024)
+                                          if not block: break
+                                          split.write(block)
+                                  if part.name not in names:
+                                      subprocess.run(gh+['upload',tag,str(part)],check=True)
+                                  part.unlink()
+                          index.write_text('Join these files in order before extracting LohrFPGA.zip.\n'+'\n'.join(parts))
+                          subprocess.run(gh+['upload',tag,str(index)],check=True)
 
           if __name__=='__main__':
               main()
